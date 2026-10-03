@@ -293,4 +293,117 @@ Your goal is to assist patients, answer inquiries regarding clinic hours/doctors
       expect(hvacRes.toLowerCase()).toMatch(/heating|cooling|home|service/)
     })
   })
+
+  // ─── 5. AI Appointment Booking Urgent Medical & Emergency Guard ────────────
+  describe('AI Appointment Booking: Urgent Medical Triage & State Guard', () => {
+    const clinicSystemPrompt = `You are GrovAI, an elite Medical & Dental Clinic AI Front-Desk Receptionist.
+Your goal is to assist patients, answer inquiries regarding clinic hours/doctors, and book appointments using the 'book_clinic_appointment' tool.
+
+**Clinic Information:**
+- Hours: Mon - Sat: 9:00 AM - 6:00 PM (Closed Sundays)
+- Doctors: Dr. Verma (General Dentistry), Dr. Reddy (Orthodontics)
+- When patient provides name, phone, date, and time, invoke the 'book_clinic_appointment' tool.`
+
+    const turn1User = 'Customer: Hi, I want to book a dental consultation. I need an appointment with Dr. K. Dharma Reddy. What slots are available?'
+    const turn1Reply = 'Assistant: Hello! I can certainly help you book an appointment at the clinic. Could you please tell me your full name, phone number, and preferred date/time?'
+    const turn2User = 'Customer: i am james bond'
+    const turn2Reply = 'Assistant: Thank you, James! Could you please share your contact phone number and preferred appointment date and time so our clinic team can schedule your consultation?'
+    const turn3User = 'Customer: My phone is 9876543210 and tomorrow at 10am works.'
+    const turn3Reply = 'Assistant: Thank you, James! I have recorded your clinic appointment request for Tomorrow. Our medical front-desk team will confirm your slot shortly on 9876543210. Is there anything specific you would like our doctor to prepare for your consultation?'
+
+    it('1. normal booking flow progresses accurately', () => {
+      const res = getSimulatedResponse(turn1User, clinicSystemPrompt)
+      expect(res.toLowerCase()).toContain('appointment')
+      expect(res.toLowerCase()).toMatch(/name|phone|date/)
+      expect(res.toLowerCase()).not.toContain('property search')
+    })
+
+    it('2. name followed by phone/date records appointment details', () => {
+      const prompt = [turn1User, turn1Reply, turn2User, turn2Reply, turn3User].join('\n')
+      const res = getSimulatedResponse(prompt, clinicSystemPrompt)
+      expect(res).toContain('James')
+      expect(res).toContain('9876543210')
+      expect(res.toLowerCase()).toContain('recorded your clinic appointment request')
+      expect(res).toContain('Is there anything specific you would like our doctor to prepare for your consultation?')
+    })
+
+    it('3. emergency message after phone/date triggers urgent triage and does NOT repeat routine confirmation', () => {
+      const turn4Emergency = 'Customer: I have severe bleeding and acute pain, can I get emergency advice or immediate attention?'
+      const prompt = [turn1User, turn1Reply, turn2User, turn2Reply, turn3User, turn3Reply, turn4Emergency].join('\n')
+      const res = getSimulatedResponse(prompt, clinicSystemPrompt)
+
+      // Must NOT repeat routine confirmation or ask doctor preparation question again
+      expect(res).not.toContain('I have recorded your clinic appointment request')
+      expect(res).not.toContain('Is there anything specific you would like our doctor to prepare for your consultation?')
+
+      // Must NOT claim unexecuted doctor alerts, flagging, or dispatch
+      expect(res).not.toContain('flagged')
+      expect(res).not.toContain('Dr. Verma and Dr. Reddy')
+
+      // Must provide safety-first emergency guidance and truthful limitations
+      expect(res).toContain('Urgent Medical Notice')
+      expect(res).toContain('James')
+      expect(res).toContain('cannot provide medical diagnoses or treatment instructions')
+      expect(res).toContain('nor can I alert doctors or dispatch emergency services')
+      expect(res).toContain('immediate professional medical care or visit the nearest hospital emergency room')
+      expect(res).toContain('Standard clinic consultation hours are Monday to Saturday, 9:00 AM - 6:00 PM (Closed Sundays)')
+      expect(res).toContain('routine appointments cannot substitute for emergency evaluation')
+    })
+
+    it('4. severe bleeding triggers immediate emergency notice without clinical diagnosis or false doctor alerts', () => {
+      const prompt = 'Customer: I am bleeding heavily from my mouth after a dental extraction.'
+      const res = getSimulatedResponse(prompt, clinicSystemPrompt)
+
+      expect(res).toContain('Urgent Medical Notice')
+      expect(res.toLowerCase()).toMatch(/emergency|emergency room/)
+      expect(res).toContain('cannot provide medical diagnoses')
+      expect(res).not.toContain('flagged')
+      expect(res).not.toContain('Dr. Verma')
+      expect(res.toLowerCase()).not.toContain('property search')
+    })
+
+    it('5. acute pain and swelling triggers urgent medical guidance and emergency contact advice', () => {
+      const prompt = 'Customer: I have acute pain and significant jaw swelling, what should I do right now?'
+      const res = getSimulatedResponse(prompt, clinicSystemPrompt)
+
+      expect(res).toContain('Urgent Medical Notice')
+      expect(res).toContain('nor can I alert doctors or dispatch emergency services')
+      expect(res).toContain('cannot provide medical diagnoses')
+      expect(res).not.toContain('flagged')
+    })
+
+    it('6. emergency message without prior booking provides safety triage instead of fake booking', () => {
+      const prompt = 'Customer: Emergency! My tooth broke in an accident with heavy bleeding.'
+      const res = getSimulatedResponse(prompt, clinicSystemPrompt)
+
+      expect(res).toContain('Urgent Medical Notice')
+      expect(res.toLowerCase()).toMatch(/emergency/)
+      expect(res).not.toContain('I have recorded your clinic appointment request')
+      expect(res).not.toContain('flagged')
+    })
+
+    it('7. non-emergency preparation details after phone/date are acknowledged with exact truthful phrasing without looping intake question', () => {
+      const turn4Notes = 'Customer: Please note I need a root canal evaluation and I am allergic to penicillin.'
+      const prompt = [turn1User, turn1Reply, turn2User, turn2Reply, turn3User, turn3Reply, turn4Notes].join('\n')
+      const res = getSimulatedResponse(prompt, clinicSystemPrompt)
+
+      // Exact approved phrasing
+      expect(res).toBe('Thank you, James. I have noted your consultation preferences for the front-desk team to review before your appointment.')
+
+      // Must NOT claim unverified file/database writes
+      expect(res).not.toContain('consultation file')
+      // Must not re-ask the exact same preparation prompt
+      expect(res).not.toContain('Is there anything specific you would like our doctor to prepare for your consultation?')
+    })
+
+    it('8. real-estate employee continues to produce real-estate behavior without regression', () => {
+      const rePrompt = 'Customer: Hello, looking for a 3 BHK villa in Tirupati with budget 1.5 Cr'
+      const reSystemPrompt = 'You are GrovAI, an elite AI Real Estate Lead Receptionist for Grovaitech Real Estate.'
+      const res = getSimulatedResponse(rePrompt, reSystemPrompt)
+
+      expect(res.toLowerCase()).toMatch(/villa|3 bhk|tirupati|property|real estate|budget/)
+      expect(res).not.toContain('Urgent Medical Notice')
+      expect(res.toLowerCase()).not.toContain('clinic')
+    })
+  })
 })

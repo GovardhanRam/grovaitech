@@ -108,7 +108,13 @@ function extractNameFromText(text: string): string | null {
   const introMatch = text.match(/(?:my name is|i am|this is|call me)\s+([A-Za-z]+)/i)
   if (introMatch && introMatch[1]) {
     const n = introMatch[1].trim()
-    const black = ['looking', 'interested', 'a', 'the', 'here', 'customer', 'user', 'buyer', 'my', 'and', 'number', 'phone', 'ready', 'booking', 'visiting', 'planning']
+    const black = [
+      'looking', 'interested', 'a', 'the', 'here', 'customer', 'user', 'buyer', 'my', 'and', 'number', 'phone',
+      'ready', 'booking', 'visiting', 'planning', 'allergic', 'suffering', 'experiencing', 'having', 'in', 'at',
+      'on', 'with', 'from', 'seeking', 'asking', 'calling', 'trying', 'writing', 'hoping', 'getting', 'wondering',
+      'reaching', 'checking', 'requesting', 'not', 'just', 'so', 'very', 'okay', 'fine', 'good', 'bad', 'sick',
+      'pregnant', 'an', 'afraid', 'scared', 'worried', 'bleeding', 'hurting'
+    ]
     if (n.length > 1 && !black.includes(n.toLowerCase())) {
       return n.charAt(0).toUpperCase() + n.slice(1)
     }
@@ -300,15 +306,61 @@ export const getSimulatedResponse = (prompt: string, systemInstruction?: string)
 
   // ─── Clinic / Appointment Booking Persona ──────────────────────────────────
   if (isClinic) {
-    if (state.phone || (state.name && (query.includes("number") || query.includes("phone")))) {
+    const isUrgentMedical =
+      query.includes("emergency") ||
+      query.includes("urgent") ||
+      query.includes("bleeding") ||
+      query.includes("acute pain") ||
+      query.includes("unbearable") ||
+      query.includes("excruciating") ||
+      query.includes("severe pain") ||
+      query.includes("extreme pain") ||
+      query.includes("broken tooth") ||
+      query.includes("knocked out") ||
+      query.includes("swelling") ||
+      query.includes("swollen") ||
+      query.includes("trauma") ||
+      query.includes("accident") ||
+      query.includes("difficulty breathing") ||
+      query.includes("difficulty swallowing")
+
+    // 1. Safety-first Urgent / Emergency Medical Triage Guard (inspects CURRENT turn first)
+    if (isUrgentMedical) {
+      const patientGreeting = state.name ? `${state.name}, ` : ''
+      return `⚠️ Urgent Medical Notice: ${patientGreeting}if you are experiencing severe bleeding, acute trauma, significant swelling, or difficulty breathing, please seek immediate professional medical care or visit the nearest hospital emergency room. As an automated AI receptionist, I cannot provide medical diagnoses or treatment instructions, nor can I alert doctors or dispatch emergency services. Standard clinic consultation hours are Monday to Saturday, 9:00 AM - 6:00 PM (Closed Sundays), but routine appointments cannot substitute for emergency evaluation. Please call the clinic directly by phone or contact emergency services immediately.`
+    }
+
+    const latestPhone = extractPhoneFromText(latestMessage)
+    const latestHasPhone = Boolean(latestPhone)
+    const latestMentionsPhoneOrNumber =
+      query.includes("number") ||
+      query.includes("phone") ||
+      /\b\d{10}\b/.test(query)
+
+    // 2. Current turn provides phone / schedule intake confirmation
+    if (latestHasPhone || (state.name && latestMentionsPhoneOrNumber)) {
       const greeting = state.name ? `Thank you, ${state.name}!` : 'Thank you!'
       const dateText = state.site_visit_date ? ` for ${state.site_visit_date}` : ''
-      const phoneText = state.phone ? ` on ${state.phone}` : ''
+      const phoneNum = latestPhone || state.phone
+      const phoneText = phoneNum ? ` on ${phoneNum}` : ''
       return `${greeting} I have recorded your clinic appointment request${dateText}. Our medical front-desk team will confirm your slot shortly${phoneText}. Is there anything specific you would like our doctor to prepare for your consultation?`
     }
 
+    // 3. User provided name only (awaiting phone and date/time)
     if (state.name && !state.phone) {
       return `Thank you, ${state.name}! Could you please share your contact phone number and preferred appointment date and time so our clinic team can schedule your consultation?`
+    }
+
+    // 4. Follow-up turn after phone has already been intake-recorded in previous turns
+    if (state.phone) {
+      if (query.includes("timing") || query.includes("hour") || query.includes("time") || query.includes("open")) {
+        return "Our clinic is open from 9 AM to 6 PM, Monday to Saturday. We are closed on Sundays. Let me know if you would like to book a slot!"
+      }
+      if (query.includes("doctor") || query.includes("specialist") || query.includes("dentist")) {
+        return "We have Dr. Verma (General Dentistry) and Dr. Reddy (Orthodontics) available at the clinic. Would you like to schedule a consultation with one of them?"
+      }
+      const greeting = state.name ? `Thank you, ${state.name}. ` : 'Thank you. '
+      return `${greeting}I have noted your consultation preferences for the front-desk team to review before your appointment.`
     }
 
     if (query.includes("book") || query.includes("appointment") || query.includes("schedule") || query.includes("consultation")) {
