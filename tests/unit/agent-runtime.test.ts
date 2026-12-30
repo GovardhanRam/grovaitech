@@ -222,4 +222,89 @@ describe('lib/ai/runtime - Unified Headless Agent Runtime', () => {
     expect(clinicTools.map(t => t.name)).toContain('book_clinic_appointment')
     expect(clinicTools.map(t => t.name)).not.toContain('create_lead')
   })
+
+  it('7. passes throwOnError: true to both Gemini calls in live mode and propagates errors', async () => {
+    mockGenerateContentWithTools.mockRejectedValueOnce(new Error('429 RESOURCE_EXHAUSTED'))
+
+    await expect(
+      runAgentTurn({
+        employeeSlug: 'clinic-receptionist',
+        message: 'Book appointment',
+        executionMode: 'live',
+      })
+    ).rejects.toThrow('429 RESOURCE_EXHAUSTED')
+
+    expect(mockGenerateContentWithTools).toHaveBeenCalledWith(
+      expect.objectContaining({ throwOnError: true })
+    )
+
+    // Summary generateText call also receives throwOnError: true in live mode
+    mockGenerateContentWithTools
+      .mockResolvedValueOnce({
+        text: null,
+        functionCalls: [{ name: 'create_lead', args: { name: 'Riya', phone: '+919876543210' } }],
+      })
+      .mockResolvedValueOnce({
+        text: null,
+        functionCalls: [],
+      })
+    vi.mocked(dispatchToolCall).mockResolvedValueOnce({
+      toolName: 'create_lead',
+      success: true,
+      result: { leadId: 'lead_live_1' },
+      durationMs: 10,
+    })
+    mockGenerateText.mockRejectedValueOnce(new Error('Gemini summary timeout'))
+
+    await expect(
+      runAgentTurn({
+        employeeSlug: 'real-estate-lead-receptionist',
+        message: 'Save my info',
+        executionMode: 'live',
+      })
+    ).rejects.toThrow('Gemini summary timeout')
+
+    expect(mockGenerateText).toHaveBeenCalledWith(
+      expect.objectContaining({ throwOnError: true })
+    )
+  })
+
+  it('8. blocks simulated Gemini responses in live mode even if returned by client', async () => {
+    mockGenerateContentWithTools.mockResolvedValueOnce({
+      text: 'I have recorded your clinic appointment request.',
+      functionCalls: [],
+      isSimulated: true,
+      simulationReason: 'upstream_error',
+    })
+
+    await expect(
+      runAgentTurn({
+        employeeSlug: 'clinic-receptionist',
+        message: 'Book appointment',
+        executionMode: 'live',
+      })
+    ).rejects.toThrow(/simulated response blocked in live mode/i)
+  })
+
+  it('9. preserves sandbox compatibility with throwOnError: false and surfaces simulation metadata', async () => {
+    mockGenerateContentWithTools.mockResolvedValueOnce({
+      text: 'Simulated clinic reply',
+      functionCalls: [],
+      isSimulated: true,
+      simulationReason: 'missing_api_key',
+    })
+
+    const result = await runAgentTurn({
+      employeeSlug: 'clinic-receptionist',
+      message: 'Hello',
+      executionMode: 'sandbox',
+    })
+
+    expect(mockGenerateContentWithTools).toHaveBeenCalledWith(
+      expect.objectContaining({ throwOnError: false })
+    )
+    expect(result.replyText).toBe('Simulated clinic reply')
+    expect(result.isSimulatedResponse).toBe(true)
+    expect(result.simulationReason).toBe('missing_api_key')
+  })
 })

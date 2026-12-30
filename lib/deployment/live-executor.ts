@@ -42,6 +42,8 @@ export interface LiveDeploymentTurnResult {
   leadResult?: any
   workflowResult?: any
   error?: string
+  errorCode?: 'AI_PROVIDER_UNAVAILABLE' | 'SIMULATED_RESPONSE_BLOCKED'
+  isSimulatedResponse?: boolean
 }
 
 /**
@@ -157,20 +159,58 @@ export async function executeLiveDeploymentTurn(
     const authorizedTools = canonicalTools.filter((t) => LIVE_EXECUTION_TOOL_ALLOWLIST.has(t.name))
 
     // 8. Execute Live Multi-Turn Turn via Unified Agent Runtime (GLE)
-    const turnResult = await runAgentTurn({
-      employeeSlug: canonicalEmployee.slug,
-      message: message.trim(),
-      history,
-      channel,
-      systemInstruction: compositeSystemPrompt,
-      tools: authorizedTools, // Strict whitelist containment
-      customerContext: {
-        ...customerContext,
-        clientId: deploymentRecord.client_id,
+    let turnResult
+    try {
+      turnResult = await runAgentTurn({
+        employeeSlug: canonicalEmployee.slug,
+        message: message.trim(),
+        history,
+        channel,
+        systemInstruction: compositeSystemPrompt,
+        tools: authorizedTools, // Strict whitelist containment
+        customerContext: {
+          ...customerContext,
+          clientId: deploymentRecord.client_id,
+          deploymentId: deploymentRecord.id,
+        },
+        executionMode: 'live', // Authoritative Live Execution Mode
+      })
+    } catch (runtimeErr: any) {
+      const sanitizedError = sanitizeErrorMessage(runtimeErr?.message)
+      console.error('[Live Deployment Runner AI Error]', sanitizedError)
+      return {
+        success: false,
         deploymentId: deploymentRecord.id,
-      },
-      executionMode: 'live', // Authoritative Live Execution Mode
-    })
+        clientId: deploymentRecord.client_id,
+        employeeSlug: canonicalEmployee.slug,
+        employeeName: canonicalEmployee.name,
+        replyText: '',
+        executedTools: [],
+        errorCode: 'AI_PROVIDER_UNAVAILABLE',
+        error: sanitizedError || 'AI service is temporarily unavailable.',
+      }
+    }
+
+    // Defense-in-depth: live execution must never return success for a simulated model reply
+    if (turnResult.isSimulatedResponse) {
+      console.error('[Live Deployment Runner] Blocked simulated model response in live mode.', {
+        deploymentId: deploymentRecord.id,
+        clientId: deploymentRecord.client_id,
+        simulationReason: turnResult.simulationReason,
+      })
+      return {
+        success: false,
+        deploymentId: deploymentRecord.id,
+        clientId: deploymentRecord.client_id,
+        employeeSlug: canonicalEmployee.slug,
+        employeeName: canonicalEmployee.name,
+        replyText: '',
+        executedTools: [],
+        errorCode: 'SIMULATED_RESPONSE_BLOCKED',
+        isSimulatedResponse: true,
+        error: 'AI service is temporarily unavailable. Simulated responses are blocked in live mode.',
+      }
+    }
 
     return {
       success: true,
@@ -182,9 +222,11 @@ export async function executeLiveDeploymentTurn(
       executedTools: turnResult.executedTools,
       leadResult: turnResult.leadResult,
       workflowResult: turnResult.workflowResult,
+      isSimulatedResponse: false,
     }
   } catch (err: any) {
-    console.error('[Live Deployment Runner Exception]', err)
+    const sanitizedError = sanitizeErrorMessage(err?.message)
+    console.error('[Live Deployment Runner Exception]', sanitizedError)
     return {
       success: false,
       deploymentId: options.deploymentId || '',
@@ -193,9 +235,20 @@ export async function executeLiveDeploymentTurn(
       employeeName: '',
       replyText: '',
       executedTools: [],
-      error: err?.message || 'An unexpected error occurred during live turn execution.',
+      error: sanitizedError || 'An unexpected error occurred during live turn execution.',
     }
   }
+}
+
+export function sanitizeErrorMessage(msg: unknown): string {
+  if (!msg) return ''
+  const str = typeof msg === 'string' ? msg : String(msg)
+  return str
+    .replace(/(?:AIza[0-9A-Za-z-_]{20,})/g, '[REDACTED_API_KEY]')
+    .replace(/(?:ghp_[0-9A-Za-z]{20,})/g, '[REDACTED_TOKEN]')
+    .replace(/(?:Bearer\s+[A-Za-z0-9._-]{10,})/gi, 'Bearer [REDACTED_TOKEN]')
+    .replace(/(?:eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,})/g, '[REDACTED_JWT]')
+    .replace(/\b(key|token|secret|password|apikey)=([^&\s]+)/gi, '$1=[REDACTED]')
 }
 
 /**

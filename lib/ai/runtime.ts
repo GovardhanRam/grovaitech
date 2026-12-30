@@ -69,6 +69,8 @@ export interface AgentTurnResult {
   bookingResult: Partial<PatientAppointmentData> | null
   iterations: number
   hasSimulatedWorkflow: boolean
+  isSimulatedResponse?: boolean
+  simulationReason?: 'missing_api_key' | 'upstream_error'
 }
 
 // ─── Persona & Tool Authorization Resolution ────────────────────────────────
@@ -432,6 +434,7 @@ export async function runAgentTurn(options: RunAgentTurnOptions): Promise<AgentT
 
   // 4. Multi-Turn Autonomous Reasoning Loop
   const gemini = new Gemini()
+  const isLiveMode = options.executionMode === 'live'
   let iteration = 0
   let rawAiText = ''
   const executedTools: ToolExecutionResult[] = []
@@ -439,6 +442,8 @@ export async function runAgentTurn(options: RunAgentTurnOptions): Promise<AgentT
   let leadResult: Record<string, unknown> | null = null
   let bookingResult: Record<string, unknown> | null = null
   let safeWorkflowMessage: string | null = null
+  let isSimulatedResponse = false
+  let simulationReason: 'missing_api_key' | 'upstream_error' | undefined
 
   while (iteration < maxIterations) {
     iteration++
@@ -447,7 +452,16 @@ export async function runAgentTurn(options: RunAgentTurnOptions): Promise<AgentT
       contents,
       tools: activeTools,
       systemInstruction,
+      throwOnError: isLiveMode,
     })
+
+    if (geminiRes.isSimulated) {
+      if (isLiveMode) {
+        throw new Error('AI service is temporarily unavailable: simulated response blocked in live mode.')
+      }
+      isSimulatedResponse = true
+      simulationReason = geminiRes.simulationReason
+    }
 
     if (geminiRes.functionCalls && geminiRes.functionCalls.length > 0) {
       // Group all function calls in a single model turn
@@ -554,7 +568,15 @@ export async function runAgentTurn(options: RunAgentTurnOptions): Promise<AgentT
         executedTools
       )}. Please provide a polite, natural confirmation response to the customer.`,
       systemInstruction,
+      throwOnError: isLiveMode,
     })
+    if (summaryRes.isSimulated) {
+      if (isLiveMode) {
+        throw new Error('AI service is temporarily unavailable: simulated summary response blocked in live mode.')
+      }
+      isSimulatedResponse = true
+      simulationReason = summaryRes.simulationReason
+    }
     replyText = summaryRes.text
   } else if (!replyText) {
     replyText = 'Thank you for reaching out to Grovaitech! How else may I assist you today?'
@@ -573,5 +595,7 @@ export async function runAgentTurn(options: RunAgentTurnOptions): Promise<AgentT
     bookingResult,
     iterations: iteration,
     hasSimulatedWorkflow: workflowResult ? !workflowResult.customerConfirmationAllowed : false,
+    isSimulatedResponse,
+    ...(simulationReason ? { simulationReason } : {}),
   }
 }

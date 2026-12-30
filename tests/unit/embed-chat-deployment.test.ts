@@ -306,6 +306,102 @@ describe('Commercial Deployment: Public Embeddable AI Receptionist', () => {
       expect(runAgentTurn).not.toHaveBeenCalled()
     })
 
+    it('returns safe 503 without leaking internal details when live runtime throws', async () => {
+      mockAdminSupabase.single.mockResolvedValueOnce({ data: activeDeployment, error: null })
+      vi.mocked(runAgentTurn).mockRejectedValueOnce(new Error('Gemini 429 internal quota leak'))
+
+      const req = createJsonRequest({
+        message: 'Hello',
+        deploymentId: 'dep-greenfield-01',
+      })
+
+      const res = await handleChatPost(req)
+      const json = await res.json()
+
+      expect(res.status).toBe(503)
+      expect(json.errorCode).toBe('AI_PROVIDER_UNAVAILABLE')
+      expect(json.error).toBe('AI service is temporarily unavailable. Please try again later.')
+      expect(json.error).not.toContain('internal quota leak')
+    })
+
+    it('sanitizes sensitive details in runtime error logs without logging raw error object', async () => {
+      const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+      try {
+        mockAdminSupabase.single.mockResolvedValueOnce({ data: activeDeployment, error: null })
+        const runtimeErr = Object.assign(
+          new Error(
+            'Upstream error AIzaSyDummySecretKeyValue123456 Bearer secret.token.value key=queryApiKey999 password=dbpass123'
+          ),
+          { name: 'ProviderQuotaError', status: 429 }
+        )
+        vi.mocked(runAgentTurn).mockRejectedValueOnce(runtimeErr)
+
+        const req = createJsonRequest({
+          message: 'Hello',
+          deploymentId: 'dep-greenfield-01',
+        })
+
+        const res = await handleChatPost(req)
+        const json = await res.json()
+        const serializedResponse = JSON.stringify(json)
+
+        expect(res.status).toBe(503)
+        expect(json.errorCode).toBe('AI_PROVIDER_UNAVAILABLE')
+        expect(json.error).toBe('AI service is temporarily unavailable. Please try again later.')
+        expect(serializedResponse).not.toContain('AIzaSyDummySecretKeyValue123456')
+        expect(serializedResponse).not.toContain('secret.token.value')
+        expect(serializedResponse).not.toContain('queryApiKey999')
+        expect(serializedResponse).not.toContain('dbpass123')
+
+        expect(consoleErrorSpy).toHaveBeenCalledWith('[Chat API Runtime Error]', {
+          deploymentId: 'dep-greenfield-01',
+          errorName: 'ProviderQuotaError',
+          status: 429,
+          message: expect.stringContaining('[REDACTED_API_KEY]'),
+        })
+        const logArg = consoleErrorSpy.mock.calls[0]?.[1]
+        expect(logArg).not.toBe(runtimeErr)
+        expect(logArg).not.toHaveProperty('stack')
+        const serializedLog = JSON.stringify(logArg)
+        expect(serializedLog).toContain('Bearer [REDACTED_TOKEN]')
+        expect(serializedLog).toContain('key=[REDACTED]')
+        expect(serializedLog).toContain('password=[REDACTED]')
+        expect(serializedLog).not.toContain('AIzaSyDummySecretKeyValue123456')
+        expect(serializedLog).not.toContain('secret.token.value')
+        expect(serializedLog).not.toContain('queryApiKey999')
+        expect(serializedLog).not.toContain('dbpass123')
+      } finally {
+        consoleErrorSpy.mockRestore()
+      }
+    })
+
+    it('blocks simulated responses in live deployment mode with safe 503', async () => {
+      mockAdminSupabase.single.mockResolvedValueOnce({ data: activeDeployment, error: null })
+      vi.mocked(runAgentTurn).mockResolvedValueOnce({
+        replyText: 'Fabricated booking confirmation',
+        executedTools: [],
+        workflowResult: null,
+        leadResult: null,
+        bookingResult: null,
+        iterations: 1,
+        hasSimulatedWorkflow: false,
+        isSimulatedResponse: true,
+        simulationReason: 'missing_api_key',
+      })
+
+      const req = createJsonRequest({
+        message: 'Book site visit',
+        deploymentId: 'dep-greenfield-01',
+      })
+
+      const res = await handleChatPost(req)
+      const json = await res.json()
+
+      expect(res.status).toBe(503)
+      expect(json.errorCode).toBe('SIMULATED_RESPONSE_BLOCKED')
+      expect(json.message).toBeUndefined()
+    })
+
     it('allows safe conversation for unauthenticated website guest visitors', async () => {
       // Unauthenticated visitor (auth.getUser returns null user)
       mockServerSupabase.auth.getUser.mockResolvedValueOnce({ data: { user: null }, error: null })

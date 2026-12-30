@@ -843,6 +843,34 @@ describe('WhatsApp Webhook Route - app/api/webhooks/whatsapp/route.ts', () => {
       const json = await response.json()
       expect(json.status).toBe('ERROR_HANDLED')
       expect(json.message).toContain('AI Tool Inference Engine Timeout')
+      expect(sendWhatsAppTextMessage).not.toHaveBeenCalled()
+    })
+
+    it('blocks simulated Gemini responses on WhatsApp webhook without sending outbound reply', async () => {
+      vi.mocked(verifyMetaSignature).mockReturnValueOnce({ isValid: true })
+      mockGenerateContentWithTools.mockResolvedValueOnce({
+        text: 'I have recorded your clinic appointment request.',
+        functionCalls: [],
+        isSimulated: true,
+        simulationReason: 'missing_api_key',
+      })
+
+      const payload = createInboundMessagePayload('msg_sim_block_001', '919876543210', 'Book clinic visit')
+
+      const request = new NextRequest('http://localhost:3000/api/webhooks/whatsapp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+
+      const response = await POST(request)
+      expect(response.status).toBe(200)
+      const json = await response.json()
+      expect(json.status).toBe('ERROR_HANDLED')
+      expect(sendWhatsAppTextMessage).not.toHaveBeenCalled()
+      expect(mockGenerateContentWithTools).toHaveBeenCalledWith(
+        expect.objectContaining({ throwOnError: true })
+      )
     })
   })
 
