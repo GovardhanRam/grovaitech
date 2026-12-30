@@ -9,7 +9,7 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server'
-import { executeLiveDeploymentTurn } from '@/lib/deployment/live-executor'
+import { executeLiveDeploymentTurn, sanitizeErrorMessage } from '@/lib/deployment/live-executor'
 import type { ConversationTurn } from '@/lib/ai/runtime'
 
 export interface InboundDeploymentMessageBody {
@@ -97,22 +97,71 @@ export async function POST(
 
     // 4. Return Structured Result
     if (!result.success) {
-      const statusCode = result.error?.includes('not found')
-        ? 404
-        : result.error?.includes('Authorization Error')
-        ? 403
-        : 400
+      const isAiUnavailable =
+        result.errorCode === 'AI_PROVIDER_UNAVAILABLE' ||
+        result.errorCode === 'SIMULATED_RESPONSE_BLOCKED'
 
-      return NextResponse.json(result, { status: statusCode })
+      if (isAiUnavailable) {
+        return NextResponse.json(
+          {
+            success: false,
+            deploymentId: result.deploymentId,
+            clientId: result.clientId,
+            employeeSlug: result.employeeSlug,
+            employeeName: result.employeeName,
+            replyText: '',
+            executedTools: [],
+            errorCode: result.errorCode,
+            error: 'AI service is temporarily unavailable. Please try again later.',
+          },
+          { status: 503 }
+        )
+      }
+
+      if (result.error?.startsWith('Security / Lookup Error:')) {
+        return NextResponse.json(result, { status: 404 })
+      }
+
+      if (result.error?.startsWith('Authorization Error:')) {
+        return NextResponse.json(result, { status: 403 })
+      }
+
+      if (result.error?.startsWith('Validation Error:')) {
+        return NextResponse.json(result, { status: 400 })
+      }
+
+      // Pre-runtime, configuration, or unexpected internal failures must never expose internal details
+      console.error('[Deployment Inbound Messages API Failure]', {
+        deploymentId,
+        errorCode: result.errorCode,
+        message: sanitizeErrorMessage(result.error),
+      })
+      return NextResponse.json(
+        {
+          success: false,
+          deploymentId: result.deploymentId,
+          clientId: result.clientId,
+          employeeSlug: result.employeeSlug,
+          employeeName: result.employeeName,
+          replyText: '',
+          executedTools: [],
+          error: 'An unexpected internal error occurred.',
+        },
+        { status: 500 }
+      )
     }
 
     return NextResponse.json(result, { status: 200 })
   } catch (err: any) {
-    console.error('[Deployment Inbound Messages API Exception]', err)
+    console.error('[Deployment Inbound Messages API Exception]', {
+      errorName: err?.name || 'Error',
+      status: err?.status,
+      message: sanitizeErrorMessage(err?.message || String(err)),
+    })
     return NextResponse.json(
       {
         success: false,
-        error: err?.message || 'An unexpected internal error occurred.',
+        error: 'An unexpected internal error occurred.',
       },
       { status: 500 }
     )

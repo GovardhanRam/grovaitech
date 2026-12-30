@@ -622,4 +622,41 @@ describe('Client Deployment Live Runtime Runner & Tenant-Scoped Lead Creation', 
     // createLead must NOT have been called
     expect(createLead).not.toHaveBeenCalled()
   })
+
+  // 20. Live executor classifies upstream Gemini failures and redacts secrets
+  it('20. fails closed with AI_PROVIDER_UNAVAILABLE and redacts secrets when Gemini throws in live mode', async () => {
+    mockGenerateContentWithTools.mockRejectedValueOnce(
+      new Error('Upstream error 429 for key AIzaSyD1234567890abcdefghij123456')
+    )
+
+    const res = await executeLiveDeploymentTurn({
+      deploymentId: 'dep-client-apex-real-estate-lead-receptionist',
+      message: 'Hello',
+    })
+
+    expect(res.success).toBe(false)
+    expect(res.errorCode).toBe('AI_PROVIDER_UNAVAILABLE')
+    expect(res.replyText).toBe('')
+    expect(res.error).not.toContain('AIzaSyD')
+    expect(res.error).toContain('[REDACTED_API_KEY]')
+  })
+
+  // 21. Live executor blocks simulated responses even if returned from runtime client
+  it('21. fails closed without fabricated text if a simulated reply reaches live execution', async () => {
+    mockGenerateContentWithTools.mockResolvedValueOnce({
+      text: 'Fabricated clinic booking confirmation',
+      functionCalls: [],
+      isSimulated: true,
+      simulationReason: 'missing_api_key',
+    })
+
+    const res = await executeLiveDeploymentTurn({
+      deploymentId: 'dep-client-apex-real-estate-lead-receptionist',
+      message: 'Book visit',
+    })
+
+    expect(res.success).toBe(false)
+    expect(res.errorCode).toBe('AI_PROVIDER_UNAVAILABLE')
+    expect(res.replyText).toBe('')
+  })
 })

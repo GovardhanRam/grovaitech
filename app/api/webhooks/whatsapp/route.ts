@@ -146,8 +146,12 @@ export async function POST(request: NextRequest) {
         channel: 'whatsapp',
       })
 
-      if (!turnResult.success && turnResult.error) {
-        throw new Error(turnResult.error)
+      if (!turnResult.success) {
+        throw new Error(turnResult.error || 'Live deployment turn failed.')
+      }
+
+      if (turnResult.isSimulatedResponse) {
+        throw new Error('AI service is temporarily unavailable: simulated response blocked in live mode.')
       }
 
       const aiResponse = turnResult.replyText

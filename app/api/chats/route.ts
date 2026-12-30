@@ -13,6 +13,7 @@ import { runAgentTurn, resolveAuthorizedTools } from '@/lib/ai/runtime'
 import { getCanonicalEmployeeBySlug } from '@/lib/employees/registry'
 import { extractRealEstateLead, extractGbpLead } from '@/lib/leads/extractor'
 import { executeRealEstateWorkflow, getSiteVisitCustomerMessage } from '@/lib/workflows/executor'
+import { sanitizeErrorMessage } from '@/lib/deployment/live-executor'
 import { createLead } from '@/app/actions/leads'
 import type { ClientDeployment } from '@/lib/deployment/types'
 
@@ -128,16 +129,47 @@ export async function POST(request: NextRequest) {
       customerContext.deploymentId = deploymentRecord.id
     }
 
-    const turnResult = await runAgentTurn({
-      employeeSlug: effectiveEmployeeSlug,
-      message,
-      history,
-      channel: 'web_chat',
-      customerContext,
-      systemInstruction,
-      tools: authorizedTools,
-      executionMode,
-    })
+    let turnResult
+    try {
+      turnResult = await runAgentTurn({
+        employeeSlug: effectiveEmployeeSlug,
+        message,
+        history,
+        channel: 'web_chat',
+        customerContext,
+        systemInstruction,
+        tools: authorizedTools,
+        executionMode,
+      })
+    } catch (runtimeErr: any) {
+      console.error('[Chat API Runtime Error]', {
+        deploymentId: deploymentRecord?.id,
+        errorName: runtimeErr?.name || 'Error',
+        status: runtimeErr?.status,
+        message: sanitizeErrorMessage(runtimeErr?.message || String(runtimeErr)),
+      })
+      return NextResponse.json(
+        {
+          error: 'AI service is temporarily unavailable. Please try again later.',
+          errorCode: 'AI_PROVIDER_UNAVAILABLE',
+        },
+        { status: 503 }
+      )
+    }
+
+    if (executionMode === 'live' && turnResult.isSimulatedResponse) {
+      console.error('[Chat API] Blocked simulated response in live deployment mode.', {
+        deploymentId: deploymentRecord?.id,
+        simulationReason: turnResult.simulationReason,
+      })
+      return NextResponse.json(
+        {
+          error: 'AI service is temporarily unavailable. Please try again later.',
+          errorCode: 'SIMULATED_RESPONSE_BLOCKED',
+        },
+        { status: 503 }
+      )
+    }
 
     let finalText = turnResult.replyText
     let capturedLead = turnResult.leadResult
@@ -290,11 +322,17 @@ export async function POST(request: NextRequest) {
       toolResults: turnResult.executedTools.length > 0 ? turnResult.executedTools : undefined,
       lead: capturedLead,
       workflow: capturedWorkflow,
+      ...(turnResult.isSimulatedResponse
+        ? {
+            isSimulated: true,
+            simulationReason: turnResult.simulationReason,
+          }
+        : {}),
     })
   } catch (error: any) {
     console.error('[API Chat Exception]', error)
     return NextResponse.json(
-      { error: error?.message || String(error) },
+      { error: 'Unable to process your message right now. Please try again later.' },
       { status: 500 }
     )
   }

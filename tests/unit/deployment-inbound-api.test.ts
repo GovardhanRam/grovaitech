@@ -11,9 +11,13 @@ import { POST } from '@/app/api/deployments/[deploymentId]/messages/route'
 import { executeLiveDeploymentTurn } from '@/lib/deployment/live-executor'
 import { NextRequest } from 'next/server'
 
-vi.mock('@/lib/deployment/live-executor', () => ({
-  executeLiveDeploymentTurn: vi.fn(),
-}))
+vi.mock('@/lib/deployment/live-executor', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/deployment/live-executor')>()
+  return {
+    ...actual,
+    executeLiveDeploymentTurn: vi.fn(),
+  }
+})
 
 describe('Inbound Deployment Message Ingress Boundary (POST /api/deployments/[deploymentId]/messages)', () => {
   beforeEach(() => {
@@ -231,5 +235,147 @@ describe('Inbound Deployment Message Ingress Boundary (POST /api/deployments/[de
     expect(json.leadResult.client_id).toBe('client-apex-101')
     expect(json.leadResult.deployment_id).toBe('dep-apex-101')
     expect(json.executedTools[0].toolName).toBe('create_lead')
+  })
+
+  // 8. Returns safe 503 when AI provider is unavailable
+  it('8. returns safe 503 without raw internal error details when AI provider fails', async () => {
+    vi.mocked(executeLiveDeploymentTurn).mockResolvedValueOnce({
+      success: false,
+      deploymentId: 'dep-apex-101',
+      clientId: 'client-apex-101',
+      employeeSlug: 'real-estate-lead-receptionist',
+      employeeName: 'Real Estate Lead Receptionist',
+      replyText: '',
+      executedTools: [],
+      errorCode: 'AI_PROVIDER_UNAVAILABLE',
+      error: 'Raw upstream stack detail with internal endpoint',
+    })
+
+    const req = createMockRequest('http://localhost:3000/api/deployments/dep-apex-101/messages', {
+      message: 'Hello',
+    })
+
+    const res = await POST(req, { params: Promise.resolve({ deploymentId: 'dep-apex-101' }) })
+    const json = await res.json()
+
+    expect(res.status).toBe(503)
+    expect(json.success).toBe(false)
+    expect(json.errorCode).toBe('AI_PROVIDER_UNAVAILABLE')
+    expect(json.error).toBe('AI service is temporarily unavailable. Please try again later.')
+    expect(json.error).not.toContain('Raw upstream stack detail')
+  })
+
+  // 9. Returns safe 500 when an unexpected exception escapes
+  it('9. returns safe generic 500 message on unexpected internal exception', async () => {
+    vi.mocked(executeLiveDeploymentTurn).mockRejectedValueOnce(new Error('secret internal db error'))
+
+    const req = createMockRequest('http://localhost:3000/api/deployments/dep-apex-101/messages', {
+      message: 'Hello',
+    })
+
+    const res = await POST(req, { params: Promise.resolve({ deploymentId: 'dep-apex-101' }) })
+    const json = await res.json()
+
+    expect(res.status).toBe(500)
+    expect(json.success).toBe(false)
+    expect(json.error).toBe('An unexpected internal error occurred.')
+    expect(json.error).not.toContain('secret internal db error')
+  })
+
+  // 10. M2: Pre-runtime failure (even containing "not found") returns safe 500 and sanitized log
+  it('10. returns safe 500 and sanitizes logs for pre-runtime failures without known error prefix', async () => {
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      vi.mocked(executeLiveDeploymentTurn).mockResolvedValueOnce({
+        success: false,
+        deploymentId: 'dep-apex-101',
+        clientId: 'client-apex-101',
+        employeeSlug: 'real-estate-lead-receptionist',
+        employeeName: 'Real Estate Lead Receptionist',
+        replyText: '',
+        executedTools: [],
+        error:
+          'DB relation "client_deployments" not found; password=supersecretvalue key=querySecret123 AIzaSyDummySecretKeyValue123456 Bearer secret.token.value',
+      })
+
+      const req = createMockRequest('http://localhost:3000/api/deployments/dep-apex-101/messages', {
+        message: 'Hello',
+      })
+
+      const res = await POST(req, { params: Promise.resolve({ deploymentId: 'dep-apex-101' }) })
+      const json = await res.json()
+      const serializedResponse = JSON.stringify(json)
+
+      expect(res.status).toBe(500)
+      expect(json.success).toBe(false)
+      expect(json.error).toBe('An unexpected internal error occurred.')
+      expect(serializedResponse).not.toContain('client_deployments')
+      expect(serializedResponse).not.toContain('supersecretvalue')
+      expect(serializedResponse).not.toContain('querySecret123')
+      expect(serializedResponse).not.toContain('AIzaSyDummySecretKeyValue123456')
+      expect(serializedResponse).not.toContain('secret.token.value')
+
+      expect(consoleErrorSpy).toHaveBeenCalledWith('[Deployment Inbound Messages API Failure]', {
+        deploymentId: 'dep-apex-101',
+        errorCode: undefined,
+        message: expect.stringContaining('password=[REDACTED]'),
+      })
+      const logPayload = consoleErrorSpy.mock.calls[0]?.[1] as { message?: string }
+      expect(logPayload.message).toContain('key=[REDACTED]')
+      expect(logPayload.message).toContain('[REDACTED_API_KEY]')
+      expect(logPayload.message).toContain('Bearer [REDACTED_TOKEN]')
+      expect(logPayload.message).not.toContain('supersecretvalue')
+      expect(logPayload.message).not.toContain('querySecret123')
+      expect(logPayload.message).not.toContain('AIzaSyDummySecretKeyValue123456')
+      expect(logPayload.message).not.toContain('secret.token.value')
+    } finally {
+      consoleErrorSpy.mockRestore()
+    }
+  })
+
+  // 11. M2: Unexpected thrown exception logs structured sanitized metadata without raw Error/stack
+  it('11. sanitizes logs and omits raw exception object/stack on unexpected thrown error', async () => {
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const thrownError = Object.assign(
+        new Error(
+          'Upstream failure AIzaSyDummySecretKeyValue123456 Bearer secret.token.value token=rawTok123'
+        ),
+        { name: 'UpstreamCrashError', status: 502 }
+      )
+      vi.mocked(executeLiveDeploymentTurn).mockRejectedValueOnce(thrownError)
+
+      const req = createMockRequest('http://localhost:3000/api/deployments/dep-apex-101/messages', {
+        message: 'Hello',
+      })
+
+      const res = await POST(req, { params: Promise.resolve({ deploymentId: 'dep-apex-101' }) })
+      const json = await res.json()
+      const serializedResponse = JSON.stringify(json)
+
+      expect(res.status).toBe(500)
+      expect(json.success).toBe(false)
+      expect(json.error).toBe('An unexpected internal error occurred.')
+      expect(serializedResponse).not.toContain('AIzaSyDummySecretKeyValue123456')
+      expect(serializedResponse).not.toContain('secret.token.value')
+      expect(serializedResponse).not.toContain('rawTok123')
+
+      expect(consoleErrorSpy).toHaveBeenCalledWith('[Deployment Inbound Messages API Exception]', {
+        errorName: 'UpstreamCrashError',
+        status: 502,
+        message: expect.stringContaining('[REDACTED_API_KEY]'),
+      })
+      const logArg = consoleErrorSpy.mock.calls[0]?.[1]
+      expect(logArg).not.toBe(thrownError)
+      expect(logArg).not.toHaveProperty('stack')
+      const serializedLog = JSON.stringify(logArg)
+      expect(serializedLog).toContain('Bearer [REDACTED_TOKEN]')
+      expect(serializedLog).toContain('token=[REDACTED]')
+      expect(serializedLog).not.toContain('AIzaSyDummySecretKeyValue123456')
+      expect(serializedLog).not.toContain('secret.token.value')
+      expect(serializedLog).not.toContain('rawTok123')
+    } finally {
+      consoleErrorSpy.mockRestore()
+    }
   })
 })

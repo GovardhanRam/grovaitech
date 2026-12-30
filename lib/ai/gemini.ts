@@ -42,6 +42,8 @@ export interface GenerateTextOptions {
   throwOnError?: boolean
 }
 
+export type SimulationReason = 'missing_api_key' | 'upstream_error'
+
 export interface GenerateTextResponse {
   text: string
   usage?: {
@@ -49,6 +51,8 @@ export interface GenerateTextResponse {
     candidatesTokens: number
     totalTokens: number
   }
+  isSimulated?: boolean
+  simulationReason?: SimulationReason
 }
 
 export interface EmbedTextOptions {
@@ -82,12 +86,15 @@ export interface GenerateWithToolsOptions {
   systemInstruction?: string
   temperature?: number
   timeoutMs?: number
+  throwOnError?: boolean
 }
 
 export interface GenerateWithToolsResponse {
   text: string | null
   functionCalls?: FunctionCallItem[]
   rawResponse?: any
+  isSimulated?: boolean
+  simulationReason?: SimulationReason
 }
 
 // ─── Local Dynamic Fallback Simulation ──────────────────────────────────────
@@ -503,7 +510,7 @@ export class Gemini {
   private genAI: GoogleGenerativeAI | null = null
 
   constructor(apiKey?: string) {
-    this.apiKey = (apiKey || process.env.GEMINI_API_KEY || "").trim()
+    this.apiKey = (apiKey ?? process.env.GEMINI_API_KEY ?? "").trim()
     if (this.apiKey && !this.apiKey.includes('placeholder')) {
       this.genAI = new GoogleGenerativeAI(this.apiKey)
     }
@@ -531,6 +538,8 @@ export class Gemini {
       }
       return {
         text: getSimulatedResponse(options.prompt, options.systemInstruction),
+        isSimulated: true,
+        simulationReason: 'missing_api_key',
       }
     }
 
@@ -567,6 +576,7 @@ export class Gemini {
               totalTokens: res.usageMetadata.totalTokenCount || 0,
             }
           : undefined,
+        isSimulated: false,
       }
     } catch (error: any) {
       console.error(`[Gemini API Error] (${modelName}):`, {
@@ -581,6 +591,8 @@ export class Gemini {
 
       return {
         text: getSimulatedResponse(options.prompt, options.systemInstruction),
+        isSimulated: true,
+        simulationReason: 'upstream_error',
       }
     }
   }
@@ -595,10 +607,15 @@ export class Gemini {
     const timeoutMs = options.timeoutMs ?? DEFAULT_GEMINI_TIMEOUT_MS
 
     if (!this.genAI) {
+      if (options.throwOnError) {
+        throw new Error('Gemini API credentials unavailable: GEMINI_API_KEY is missing or invalid.')
+      }
       const promptText = options.prompt || extractConversationTextFromContents(options.contents)
       return {
         text: getSimulatedResponse(promptText, options.systemInstruction),
         functionCalls: [],
+        isSimulated: true,
+        simulationReason: 'missing_api_key',
       }
     }
 
@@ -648,6 +665,7 @@ export class Gemini {
         text,
         functionCalls: functionCalls.length > 0 ? functionCalls : undefined,
         rawResponse: response,
+        isSimulated: false,
       }
     } catch (error: any) {
       console.error(`[Gemini Tool Calling API Error] (${modelName}):`, {
@@ -656,10 +674,16 @@ export class Gemini {
         errorDetails: error?.errorDetails,
       })
 
+      if (options.throwOnError) {
+        throw error
+      }
+
       const promptText = options.prompt || extractConversationTextFromContents(options.contents)
       return {
         text: getSimulatedResponse(promptText, options.systemInstruction),
         functionCalls: [],
+        isSimulated: true,
+        simulationReason: 'upstream_error',
       }
     }
   }

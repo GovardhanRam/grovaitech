@@ -406,4 +406,162 @@ Your goal is to assist patients, answer inquiries regarding clinic hours/doctors
       expect(res.toLowerCase()).not.toContain('clinic')
     })
   })
+
+  // ─── 6. Phase 1A: Live-Mode Truthfulness Guard (throwOnError & metadata) ────
+  describe('Phase 1A: Live-Mode Truthfulness Guard', () => {
+    it('marks sandbox/offline generateContentWithTools responses as simulated with missing_api_key', async () => {
+      const offlineClient = new Gemini('')
+      const res = await offlineClient.generateContentWithTools({
+        prompt: 'Hi, I need a dental appointment.',
+      })
+
+      expect(res.isSimulated).toBe(true)
+      expect(res.simulationReason).toBe('missing_api_key')
+      expect(res.functionCalls).toEqual([])
+      expect(res.text).toBeTruthy()
+    })
+
+    it('throws from generateContentWithTools when throwOnError is true and API key is missing', async () => {
+      const offlineClient = new Gemini('')
+
+      await expect(
+        offlineClient.generateContentWithTools({
+          prompt: 'Hi, I need a dental appointment.',
+          throwOnError: true,
+        })
+      ).rejects.toThrow(/GEMINI_API_KEY is missing or invalid/)
+    })
+
+    it('throws on upstream 429 rate limit / quota error in generateContentWithTools when throwOnError is true', async () => {
+      const rateLimitErr = Object.assign(new Error('429 RESOURCE_EXHAUSTED'), { status: 429 })
+      const mockModel = {
+        generateContent: vi.fn().mockRejectedValueOnce(rateLimitErr),
+      }
+      vi.mocked(GoogleGenerativeAI).mockImplementationOnce(() => ({
+        getGenerativeModel: vi.fn().mockReturnValue(mockModel),
+      } as any))
+
+      const client = new Gemini('valid_test_api_key_12345')
+      await expect(
+        client.generateContentWithTools({
+          prompt: 'Book clinic appointment',
+          throwOnError: true,
+        })
+      ).rejects.toThrow('429 RESOURCE_EXHAUSTED')
+    })
+
+    it('throws on timeout error in generateContentWithTools when throwOnError is true', async () => {
+      const timeoutErr = new Error('Request timed out after 15000ms')
+      const mockModel = {
+        generateContent: vi.fn().mockRejectedValueOnce(timeoutErr),
+      }
+      vi.mocked(GoogleGenerativeAI).mockImplementationOnce(() => ({
+        getGenerativeModel: vi.fn().mockReturnValue(mockModel),
+      } as any))
+
+      const client = new Gemini('valid_test_api_key_12345')
+      await expect(
+        client.generateContentWithTools({
+          prompt: 'Schedule site visit',
+          throwOnError: true,
+        })
+      ).rejects.toThrow('Request timed out after 15000ms')
+    })
+
+    it('preserves simulated fallback in generateContentWithTools when throwOnError is omitted and marks upstream_error', async () => {
+      const mockModel = {
+        generateContent: vi.fn().mockRejectedValueOnce(new Error('503 Service Unavailable')),
+      }
+      vi.mocked(GoogleGenerativeAI).mockImplementationOnce(() => ({
+        getGenerativeModel: vi.fn().mockReturnValue(mockModel),
+      } as any))
+
+      const client = new Gemini('valid_test_api_key_12345')
+      const res = await client.generateContentWithTools({
+        prompt: 'Hi, I need a dental appointment.',
+      })
+
+      expect(res.isSimulated).toBe(true)
+      expect(res.simulationReason).toBe('upstream_error')
+      expect(res.functionCalls).toEqual([])
+      expect(res.text).toBeTruthy()
+    })
+
+    it('marks live generateText and generateContentWithTools responses with isSimulated: false', async () => {
+      const mockModel = {
+        generateContent: vi.fn()
+          .mockResolvedValueOnce({
+            response: Promise.resolve({
+              text: () => 'Real text response',
+              usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 4, totalTokenCount: 9 },
+            }),
+          })
+          .mockResolvedValueOnce({
+            response: Promise.resolve({
+              text: () => 'Real tool response',
+              candidates: [],
+            }),
+          }),
+      }
+      vi.mocked(GoogleGenerativeAI).mockImplementationOnce(() => ({
+        getGenerativeModel: vi.fn().mockReturnValue(mockModel),
+      } as any))
+
+      const client = new Gemini('valid_test_api_key_12345')
+      const textRes = await client.generateText({ prompt: 'Hello' })
+      const toolRes = await client.generateContentWithTools({ prompt: 'Hello' })
+
+      expect(textRes.isSimulated).toBe(false)
+      expect(toolRes.isSimulated).toBe(false)
+    })
+
+    it('marks sandbox generateText responses as simulated with missing_api_key or upstream_error', async () => {
+      const offlineClient = new Gemini('')
+      const missingKeyRes = await offlineClient.generateText({ prompt: 'Hello' })
+      expect(missingKeyRes.isSimulated).toBe(true)
+      expect(missingKeyRes.simulationReason).toBe('missing_api_key')
+
+      const mockModel = {
+        generateContent: vi.fn().mockRejectedValueOnce(new Error('429 Too Many Requests')),
+      }
+      vi.mocked(GoogleGenerativeAI).mockImplementationOnce(() => ({
+        getGenerativeModel: vi.fn().mockReturnValue(mockModel),
+      } as any))
+
+      const liveClient = new Gemini('valid_test_api_key_12345')
+      const errorRes = await liveClient.generateText({ prompt: 'Hello' })
+      expect(errorRes.isSimulated).toBe(true)
+      expect(errorRes.simulationReason).toBe('upstream_error')
+    })
+
+    it('resolves API key cleanly for omitted, undefined, explicit empty string, and explicit key', () => {
+      const originalKey = process.env.GEMINI_API_KEY
+      process.env.GEMINI_API_KEY = 'env_test_api_key_999'
+
+      try {
+        const omittedClient = new Gemini()
+        expect(omittedClient.isAvailable()).toBe(true)
+        expect(GoogleGenerativeAI).toHaveBeenLastCalledWith('env_test_api_key_999')
+
+        const undefinedClient = new Gemini(undefined)
+        expect(undefinedClient.isAvailable()).toBe(true)
+        expect(GoogleGenerativeAI).toHaveBeenLastCalledWith('env_test_api_key_999')
+
+        const callCountBeforeEmpty = vi.mocked(GoogleGenerativeAI).mock.calls.length
+        const emptyClient = new Gemini('')
+        expect(emptyClient.isAvailable()).toBe(false)
+        expect(vi.mocked(GoogleGenerativeAI).mock.calls.length).toBe(callCountBeforeEmpty)
+
+        const explicitClient = new Gemini('explicit_test_api_key_123')
+        expect(explicitClient.isAvailable()).toBe(true)
+        expect(GoogleGenerativeAI).toHaveBeenLastCalledWith('explicit_test_api_key_123')
+      } finally {
+        if (originalKey === undefined) {
+          delete process.env.GEMINI_API_KEY
+        } else {
+          process.env.GEMINI_API_KEY = originalKey
+        }
+      }
+    })
+  })
 })
