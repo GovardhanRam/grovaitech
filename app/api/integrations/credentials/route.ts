@@ -9,8 +9,7 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server'
-import { cookies } from 'next/headers'
-import { createServerClient } from '@/lib/supabase/server'
+import { getAuthenticatedUser, requireTenantAccess } from '@/lib/auth'
 import {
   onboardCredential,
   rotateCredential,
@@ -19,71 +18,8 @@ import {
 } from '@/lib/integrations/onboarding'
 import type { IntegrationProvider } from '@/lib/integrations/types'
 
-interface AuthenticatedOperator {
-  id: string
-  email?: string
-  role?: string
-}
-
-/**
- * Authenticates the caller operator session.
- * Supports Supabase Auth SSR getUser() and mock session cookie fallback.
- * Fails closed if no valid authenticated user is found.
- */
-async function getAuthenticatedOperator(request?: NextRequest): Promise<AuthenticatedOperator | null> {
-  // 1. Try Supabase server client
-  try {
-    const supabase = await createServerClient()
-    if (supabase && typeof supabase.auth?.getUser === 'function') {
-      const { data: { user }, error } = await supabase.auth.getUser()
-      if (!error && user && user.id) {
-        return {
-          id: user.id,
-          email: user.email,
-          role: (user.user_metadata as any)?.role || 'operator',
-        }
-      }
-    }
-  } catch (err) {
-    // Continue to session cookie check
-  }
-
-  // 2. Check grovaitech_session cookie from request object first (direct in tests/edge runtime)
-  try {
-    const rawReqCookie = request?.cookies?.get('grovaitech_session')?.value
-    if (rawReqCookie) {
-      const parsed = JSON.parse(decodeURIComponent(rawReqCookie))
-      if (parsed && parsed.id) {
-        return {
-          id: parsed.id,
-          email: parsed.email,
-          role: parsed.role || 'operator',
-        }
-      }
-    }
-  } catch (err) {
-    // Continue to next/headers cookies()
-  }
-
-  // 3. Check grovaitech_session cookie via next/headers cookies() (used in app router runtime)
-  try {
-    const cookieStore = await cookies()
-    const sessionCookie = cookieStore.get('grovaitech_session')?.value
-    if (sessionCookie) {
-      const parsed = JSON.parse(decodeURIComponent(sessionCookie))
-      if (parsed && parsed.id) {
-        return {
-          id: parsed.id,
-          email: parsed.email,
-          role: parsed.role || 'operator',
-        }
-      }
-    }
-  } catch (err) {
-    // Fall through to null
-  }
-
-  return null
+function canManageTenantCredentials(access: { isPlatformAdmin: boolean; role: string }): boolean {
+  return access.isPlatformAdmin || access.role === 'owner' || access.role === 'admin'
 }
 
 /**
@@ -93,45 +29,93 @@ async function getAuthenticatedOperator(request?: NextRequest): Promise<Authenti
  *   - rotate: Rotate credentials for provider (resets certification_status to CONFIGURED)
  */
 export async function POST(request: NextRequest) {
-  const operator = await getAuthenticatedOperator(request)
-  if (!operator) {
-    return NextResponse.json(
-      { error: 'Unauthorized: Valid authenticated operator session required.', errorCode: 'UNAUTHENTICATED' },
-      { status: 401 }
-    )
-  }
-
-  let body: any
   try {
-    body = await request.json()
-  } catch (err) {
-    return NextResponse.json(
-      { error: 'Invalid JSON payload in request body.' },
-      { status: 400 }
-    )
-  }
+    const user = await getAuthenticatedUser()
+    if (!user?.id) {
+      return NextResponse.json(
+        { error: 'Unauthorized: Valid authenticated operator session required.', errorCode: 'UNAUTHENTICATED' },
+        { status: 401 }
+      )
+    }
 
-  const {
-    action = 'onboard',
-    clientId,
-    deploymentId,
-    provider,
-    credentials,
-    metadata,
-  } = body || {}
+    let body: any
+    try {
+      body = await request.json()
+    } catch {
+      return NextResponse.json(
+        { error: 'Invalid JSON payload in request body.' },
+        { status: 400 }
+      )
+    }
 
-  if (!clientId || !deploymentId || !provider) {
-    return NextResponse.json(
-      { error: 'Missing required parameters: clientId, deploymentId, and provider are required.' },
-      { status: 400 }
-    )
-  }
-
-  if (action === 'rotate') {
-    const result = await rotateCredential({
+    const {
+      action = 'onboard',
       clientId,
       deploymentId,
-      provider: provider as IntegrationProvider,
+      provider,
+      credentials,
+      metadata,
+    } = body || {}
+
+    const cleanClientId = typeof clientId === 'string' ? clientId.trim() : ''
+    const cleanDeploymentId = typeof deploymentId === 'string' ? deploymentId.trim() : ''
+    const cleanProvider = typeof provider === 'string' ? provider.trim() : ''
+
+    if (!cleanClientId || !cleanDeploymentId || !cleanProvider) {
+      return NextResponse.json(
+        { error: 'Missing required parameters: clientId, deploymentId, and provider are required.' },
+        { status: 400 }
+      )
+    }
+
+    const access = await requireTenantAccess(cleanClientId)
+    if (!access.success) {
+      return NextResponse.json(
+        {
+          error: access.status === 401
+            ? 'Unauthorized: Valid authenticated operator session required.'
+            : 'Forbidden: You do not have permission to access this workspace.',
+          errorCode: access.status === 401 ? 'UNAUTHENTICATED' : 'UNAUTHORIZED',
+        },
+        { status: access.status }
+      )
+    }
+
+    if (!canManageTenantCredentials(access)) {
+      return NextResponse.json(
+        {
+          error: 'Forbidden: Workspace owner, admin, or platform admin role required to manage credentials.',
+          errorCode: 'UNAUTHORIZED',
+        },
+        { status: 403 }
+      )
+    }
+
+    if (action === 'rotate') {
+      const result = await rotateCredential({
+        clientId: access.tenantId,
+        deploymentId: cleanDeploymentId,
+        provider: cleanProvider as IntegrationProvider,
+        credentials: credentials || {},
+        metadata,
+      })
+
+      if (!result.success) {
+        const statusCode =
+          result.errorCode === 'UNAUTHORIZED' ? 403 :
+          result.errorCode === 'DEPLOYMENT_NOT_FOUND' || result.errorCode === 'CREDENTIAL_NOT_FOUND' ? 404 :
+          result.errorCode === 'VALIDATION_FAILED' ? 400 : 409
+        return NextResponse.json({ error: result.error, errorCode: result.errorCode }, { status: statusCode })
+      }
+
+      return NextResponse.json({ success: true, data: result.data }, { status: 200 })
+    }
+
+    // Default: onboard
+    const result = await onboardCredential({
+      clientId: access.tenantId,
+      deploymentId: cleanDeploymentId,
+      provider: cleanProvider as IntegrationProvider,
       credentials: credentials || {},
       metadata,
     })
@@ -139,33 +123,17 @@ export async function POST(request: NextRequest) {
     if (!result.success) {
       const statusCode =
         result.errorCode === 'UNAUTHORIZED' ? 403 :
-        result.errorCode === 'DEPLOYMENT_NOT_FOUND' || result.errorCode === 'CREDENTIAL_NOT_FOUND' ? 404 :
-        result.errorCode === 'VALIDATION_FAILED' ? 400 : 409
+        result.errorCode === 'DEPLOYMENT_NOT_FOUND' ? 404 :
+        result.errorCode === 'CREDENTIAL_CONFLICT' ? 409 :
+        result.errorCode === 'VALIDATION_FAILED' ? 400 : 422
       return NextResponse.json({ error: result.error, errorCode: result.errorCode }, { status: statusCode })
     }
 
-    return NextResponse.json({ success: true, data: result.data }, { status: 200 })
+    return NextResponse.json({ success: true, data: result.data }, { status: 201 })
+  } catch (err) {
+    console.error('[Credentials API POST Error]', err)
+    return NextResponse.json({ error: 'Internal server error.' }, { status: 500 })
   }
-
-  // Default: onboard
-  const result = await onboardCredential({
-    clientId,
-    deploymentId,
-    provider: provider as IntegrationProvider,
-    credentials: credentials || {},
-    metadata,
-  })
-
-  if (!result.success) {
-    const statusCode =
-      result.errorCode === 'UNAUTHORIZED' ? 403 :
-      result.errorCode === 'DEPLOYMENT_NOT_FOUND' ? 404 :
-      result.errorCode === 'CREDENTIAL_CONFLICT' ? 409 :
-      result.errorCode === 'VALIDATION_FAILED' ? 400 : 422
-    return NextResponse.json({ error: result.error, errorCode: result.errorCode }, { status: statusCode })
-  }
-
-  return NextResponse.json({ success: true, data: result.data }, { status: 201 })
 }
 
 /**
@@ -173,33 +141,51 @@ export async function POST(request: NextRequest) {
  * Retrieves safe credential status. Never returns secret tokens or masked fragments.
  */
 export async function GET(request: NextRequest) {
-  const operator = await getAuthenticatedOperator(request)
-  if (!operator) {
-    return NextResponse.json(
-      { error: 'Unauthorized: Valid authenticated operator session required.', errorCode: 'UNAUTHENTICATED' },
-      { status: 401 }
-    )
+  try {
+    const user = await getAuthenticatedUser()
+    if (!user?.id) {
+      return NextResponse.json(
+        { error: 'Unauthorized: Valid authenticated operator session required.', errorCode: 'UNAUTHENTICATED' },
+        { status: 401 }
+      )
+    }
+
+    const { searchParams } = new URL(request.url)
+    const cleanClientId = (searchParams.get('clientId') || '').trim()
+    const cleanDeploymentId = (searchParams.get('deploymentId') || '').trim()
+    const cleanProvider = (searchParams.get('provider') || '').trim()
+
+    if (!cleanClientId || !cleanDeploymentId || !cleanProvider) {
+      return NextResponse.json(
+        { error: 'Missing query parameters: clientId, deploymentId, and provider are required.' },
+        { status: 400 }
+      )
+    }
+
+    const access = await requireTenantAccess(cleanClientId)
+    if (!access.success) {
+      return NextResponse.json(
+        {
+          error: access.status === 401
+            ? 'Unauthorized: Valid authenticated operator session required.'
+            : 'Forbidden: You do not have permission to access this workspace.',
+          errorCode: access.status === 401 ? 'UNAUTHENTICATED' : 'UNAUTHORIZED',
+        },
+        { status: access.status }
+      )
+    }
+
+    const status = await getSafeCredentialStatus({
+      clientId: access.tenantId,
+      deploymentId: cleanDeploymentId,
+      provider: cleanProvider as IntegrationProvider,
+    })
+
+    return NextResponse.json({ success: true, data: status }, { status: 200 })
+  } catch (err) {
+    console.error('[Credentials API GET Error]', err)
+    return NextResponse.json({ error: 'Internal server error.' }, { status: 500 })
   }
-
-  const { searchParams } = new URL(request.url)
-  const clientId = searchParams.get('clientId')
-  const deploymentId = searchParams.get('deploymentId')
-  const provider = searchParams.get('provider') as IntegrationProvider
-
-  if (!clientId || !deploymentId || !provider) {
-    return NextResponse.json(
-      { error: 'Missing query parameters: clientId, deploymentId, and provider are required.' },
-      { status: 400 }
-    )
-  }
-
-  const status = await getSafeCredentialStatus({
-    clientId,
-    deploymentId,
-    provider,
-  })
-
-  return NextResponse.json({ success: true, data: status }, { status: 200 })
 }
 
 /**
@@ -207,48 +193,79 @@ export async function GET(request: NextRequest) {
  * Revokes provider credential.
  */
 export async function DELETE(request: NextRequest) {
-  const operator = await getAuthenticatedOperator(request)
-  if (!operator) {
-    return NextResponse.json(
-      { error: 'Unauthorized: Valid authenticated operator session required.', errorCode: 'UNAUTHENTICATED' },
-      { status: 401 }
-    )
-  }
-
-  let body: any
   try {
-    body = await request.json()
-  } catch (err) {
-    // If not JSON body, check search params
-    const { searchParams } = new URL(request.url)
-    body = {
-      clientId: searchParams.get('clientId'),
-      deploymentId: searchParams.get('deploymentId'),
-      provider: searchParams.get('provider'),
+    const user = await getAuthenticatedUser()
+    if (!user?.id) {
+      return NextResponse.json(
+        { error: 'Unauthorized: Valid authenticated operator session required.', errorCode: 'UNAUTHENTICATED' },
+        { status: 401 }
+      )
     }
+
+    let body: any
+    try {
+      body = await request.json()
+    } catch {
+      // If not JSON body, check search params
+      const { searchParams } = new URL(request.url)
+      body = {
+        clientId: searchParams.get('clientId'),
+        deploymentId: searchParams.get('deploymentId'),
+        provider: searchParams.get('provider'),
+      }
+    }
+
+    const { clientId, deploymentId, provider } = body || {}
+    const cleanClientId = typeof clientId === 'string' ? clientId.trim() : ''
+    const cleanDeploymentId = typeof deploymentId === 'string' ? deploymentId.trim() : ''
+    const cleanProvider = typeof provider === 'string' ? provider.trim() : ''
+
+    if (!cleanClientId || !cleanDeploymentId || !cleanProvider) {
+      return NextResponse.json(
+        { error: 'Missing required parameters: clientId, deploymentId, and provider are required.' },
+        { status: 400 }
+      )
+    }
+
+    const access = await requireTenantAccess(cleanClientId)
+    if (!access.success) {
+      return NextResponse.json(
+        {
+          error: access.status === 401
+            ? 'Unauthorized: Valid authenticated operator session required.'
+            : 'Forbidden: You do not have permission to access this workspace.',
+          errorCode: access.status === 401 ? 'UNAUTHENTICATED' : 'UNAUTHORIZED',
+        },
+        { status: access.status }
+      )
+    }
+
+    if (!canManageTenantCredentials(access)) {
+      return NextResponse.json(
+        {
+          error: 'Forbidden: Workspace owner, admin, or platform admin role required to manage credentials.',
+          errorCode: 'UNAUTHORIZED',
+        },
+        { status: 403 }
+      )
+    }
+
+    const result = await revokeCredential({
+      clientId: access.tenantId,
+      deploymentId: cleanDeploymentId,
+      provider: cleanProvider as IntegrationProvider,
+    })
+
+    if (!result.success) {
+      const statusCode =
+        result.errorCode === 'UNAUTHORIZED' ? 403 :
+        result.errorCode === 'DEPLOYMENT_NOT_FOUND' || result.errorCode === 'CREDENTIAL_NOT_FOUND' ? 404 : 400
+      return NextResponse.json({ error: result.error, errorCode: result.errorCode }, { status: statusCode })
+    }
+
+    return NextResponse.json({ success: true, data: result.data }, { status: 200 })
+  } catch (err) {
+    console.error('[Credentials API DELETE Error]', err)
+    return NextResponse.json({ error: 'Internal server error.' }, { status: 500 })
   }
-
-  const { clientId, deploymentId, provider } = body || {}
-
-  if (!clientId || !deploymentId || !provider) {
-    return NextResponse.json(
-      { error: 'Missing required parameters: clientId, deploymentId, and provider are required.' },
-      { status: 400 }
-    )
-  }
-
-  const result = await revokeCredential({
-    clientId,
-    deploymentId,
-    provider: provider as IntegrationProvider,
-  })
-
-  if (!result.success) {
-    const statusCode =
-      result.errorCode === 'UNAUTHORIZED' ? 403 :
-      result.errorCode === 'DEPLOYMENT_NOT_FOUND' || result.errorCode === 'CREDENTIAL_NOT_FOUND' ? 404 : 400
-    return NextResponse.json({ error: result.error, errorCode: result.errorCode }, { status: statusCode })
-  }
-
-  return NextResponse.json({ success: true, data: result.data }, { status: 200 })
 }

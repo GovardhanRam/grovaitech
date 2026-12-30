@@ -9,7 +9,28 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getMockDb, saveMockDb } from '@/lib/supabase/mockDbHelper';
 
+const ALLOWED_MOCK_TABLES = new Set([
+  'users',
+  'chats',
+  'messages',
+  'documents',
+  'clients',
+  'clinic_bookings',
+  'real_estate_leads',
+  'workflow_executions',
+  'client_deployments',
+  'client_knowledge_items',
+]);
+
+function isMockDisabledInProduction() {
+  return process.env.NODE_ENV === 'production';
+}
+
 export async function GET(request: NextRequest) {
+  if (isMockDisabledInProduction()) {
+    return NextResponse.json({ error: 'Not Found' }, { status: 404 });
+  }
+
   const { searchParams } = new URL(request.url);
   const table = searchParams.get('table');
   const filterField = searchParams.get('filterField');
@@ -23,9 +44,15 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: 'Table is required' }, { status: 400 });
   }
 
+  if (!ALLOWED_MOCK_TABLES.has(table)) {
+    return NextResponse.json({ error: 'Invalid table' }, { status: 400 });
+  }
+
   try {
     const db = getMockDb();
-    const records = (db as any)[table] || [];
+    const dbRecord = db as unknown as Record<string, unknown>;
+    const rawRecords = dbRecord[table];
+    const records = Array.isArray(rawRecords) ? rawRecords : [];
 
     let result = [...records];
     if (filterField && filterVal !== null && filterVal !== undefined) {
@@ -51,12 +78,17 @@ export async function GET(request: NextRequest) {
     }
 
     return NextResponse.json({ data: result });
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    console.error('[Mock DB GET Error]', error);
+    return NextResponse.json({ error: 'Internal server error.' }, { status: 500 });
   }
 }
 
 export async function POST(request: NextRequest) {
+  if (isMockDisabledInProduction()) {
+    return NextResponse.json({ error: 'Not Found' }, { status: 404 });
+  }
+
   try {
     const { action, table, data, filterField, filterVal } = await request.json();
 
@@ -64,8 +96,14 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Table is required' }, { status: 400 });
     }
 
+    if (!ALLOWED_MOCK_TABLES.has(table)) {
+      return NextResponse.json({ error: 'Invalid table' }, { status: 400 });
+    }
+
     const db = getMockDb();
-    const records = (db as any)[table] || [];
+    const dbRecord = db as unknown as Record<string, unknown>;
+    const rawRecords = dbRecord[table];
+    const records = Array.isArray(rawRecords) ? rawRecords : [];
 
     if (action === 'insert') {
       const newRecords = Array.isArray(data) ? data : [data];
@@ -75,13 +113,13 @@ export async function POST(request: NextRequest) {
         ...r
       }));
       records.push(...inserted);
-      (db as any)[table] = records;
+      dbRecord[table] = records;
       saveMockDb(db);
       return NextResponse.json({ data: Array.isArray(data) ? inserted : inserted[0] });
     }
 
     if (action === 'update') {
-      let updated: any[] = [];
+      const updated: any[] = [];
       const updatedRecords = records.map((r: any) => {
         if (filterField && String(r[filterField]) === String(filterVal)) {
           const up = { ...r, ...data };
@@ -90,7 +128,7 @@ export async function POST(request: NextRequest) {
         }
         return r;
       });
-      (db as any)[table] = updatedRecords;
+      dbRecord[table] = updatedRecords;
       saveMockDb(db);
       return NextResponse.json({ data: updated });
     }
@@ -98,13 +136,14 @@ export async function POST(request: NextRequest) {
     if (action === 'delete') {
       const remaining = records.filter((r: any) => !filterField || String(r[filterField]) !== String(filterVal));
       const deleted = records.filter((r: any) => filterField && String(r[filterField]) === String(filterVal));
-      (db as any)[table] = remaining;
+      dbRecord[table] = remaining;
       saveMockDb(db);
       return NextResponse.json({ data: deleted });
     }
 
     return NextResponse.json({ error: 'Invalid action' }, { status: 400 });
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    console.error('[Mock DB POST Error]', error);
+    return NextResponse.json({ error: 'Internal server error.' }, { status: 500 });
   }
 }

@@ -27,6 +27,15 @@ import { decryptSecret } from '@/lib/integrations/crypto'
 import { NextRequest } from 'next/server'
 import { POST, GET, DELETE } from '@/app/api/integrations/credentials/route'
 
+const { mockAuth } = vi.hoisted(() => ({
+  mockAuth: {
+    getAuthenticatedUser: vi.fn(),
+    requireTenantAccess: vi.fn(),
+  },
+}))
+
+vi.mock('@/lib/auth', () => mockAuth)
+
 describe('Phase 5T-C4: Provider Credential Onboarding', () => {
   const TEST_MASTER_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
   let memoryStore: MemoryCredentialStore
@@ -37,6 +46,14 @@ describe('Phase 5T-C4: Provider Credential Onboarding', () => {
   const validWabaId = 'waba_998877'
 
   beforeEach(() => {
+    vi.clearAllMocks()
+    mockAuth.getAuthenticatedUser.mockResolvedValue(null)
+    mockAuth.requireTenantAccess.mockResolvedValue({
+      success: false,
+      error: 'Authentication required. No valid user session found.',
+      status: 401,
+      user: null,
+    })
     process.env.ENCRYPTION_MASTER_KEY = TEST_MASTER_KEY
     memoryStore = new MemoryCredentialStore()
     setCredentialStore(memoryStore)
@@ -775,13 +792,26 @@ describe('Phase 5T-C4: Provider Credential Onboarding', () => {
       expect(data.errorCode).toBe('UNAUTHENTICATED')
     })
 
-    it('31. POST route with valid mock operator session onboards credential (201 Created)', async () => {
-      const sessionData = JSON.stringify({ id: 'op-123', email: 'op@example.com', role: 'admin' })
+    const mockAuthenticatedOwner = (targetClientId = clientId) => {
+      mockAuth.getAuthenticatedUser.mockResolvedValue({
+        id: 'op-123',
+        email: 'op@example.com',
+      })
+      mockAuth.requireTenantAccess.mockResolvedValue({
+        success: true,
+        user: { id: 'op-123', email: 'op@example.com' },
+        tenant: { id: targetClientId, name: 'Test Client', slug: targetClientId, type: 'customer', status: 'active' },
+        tenantId: targetClientId,
+        membership: { role: 'owner', status: 'active' },
+        role: 'owner',
+        isPlatformAdmin: false,
+      })
+    }
+
+    it('31. POST route with valid authenticated tenant owner session onboards credential (201 Created)', async () => {
+      mockAuthenticatedOwner(clientId)
       const req = new NextRequest('http://localhost:3000/api/integrations/credentials', {
         method: 'POST',
-        headers: {
-          cookie: `grovaitech_session=${encodeURIComponent(sessionData)}`,
-        },
         body: JSON.stringify({
           action: 'onboard',
           clientId,
@@ -803,6 +833,7 @@ describe('Phase 5T-C4: Provider Credential Onboarding', () => {
     })
 
     it('32. POST route with action rotate rotates credential (200 OK)', async () => {
+      mockAuthenticatedOwner(clientId)
       // First onboard directly in store
       await onboardCredential({
         clientId,
@@ -815,12 +846,8 @@ describe('Phase 5T-C4: Provider Credential Onboarding', () => {
         customStore: memoryStore,
       })
 
-      const sessionData = JSON.stringify({ id: 'op-123', email: 'op@example.com', role: 'admin' })
       const req = new NextRequest('http://localhost:3000/api/integrations/credentials', {
         method: 'POST',
-        headers: {
-          cookie: `grovaitech_session=${encodeURIComponent(sessionData)}`,
-        },
         body: JSON.stringify({
           action: 'rotate',
           clientId,
@@ -841,6 +868,7 @@ describe('Phase 5T-C4: Provider Credential Onboarding', () => {
     })
 
     it('33. GET route with valid session returns safe credential status (200 OK)', async () => {
+      mockAuthenticatedOwner(clientId)
       await onboardCredential({
         clientId,
         deploymentId,
@@ -852,14 +880,10 @@ describe('Phase 5T-C4: Provider Credential Onboarding', () => {
         customStore: memoryStore,
       })
 
-      const sessionData = JSON.stringify({ id: 'op-123', email: 'op@example.com', role: 'admin' })
       const req = new NextRequest(
         `http://localhost:3000/api/integrations/credentials?clientId=${clientId}&deploymentId=${deploymentId}&provider=meta_whatsapp`,
         {
           method: 'GET',
-          headers: {
-            cookie: `grovaitech_session=${encodeURIComponent(sessionData)}`,
-          },
         }
       )
 
@@ -874,6 +898,7 @@ describe('Phase 5T-C4: Provider Credential Onboarding', () => {
     })
 
     it('34. DELETE route with valid session revokes credential (200 OK)', async () => {
+      mockAuthenticatedOwner(clientId)
       await onboardCredential({
         clientId,
         deploymentId,
@@ -885,12 +910,8 @@ describe('Phase 5T-C4: Provider Credential Onboarding', () => {
         customStore: memoryStore,
       })
 
-      const sessionData = JSON.stringify({ id: 'op-123', email: 'op@example.com', role: 'admin' })
       const req = new NextRequest('http://localhost:3000/api/integrations/credentials', {
         method: 'DELETE',
-        headers: {
-          cookie: `grovaitech_session=${encodeURIComponent(sessionData)}`,
-        },
         body: JSON.stringify({
           clientId,
           deploymentId,
@@ -907,6 +928,7 @@ describe('Phase 5T-C4: Provider Credential Onboarding', () => {
     })
 
     it('35. POST route returns 409 conflict when onboarding active duplicate', async () => {
+      mockAuthenticatedOwner(clientId)
       await onboardCredential({
         clientId,
         deploymentId,
@@ -918,12 +940,8 @@ describe('Phase 5T-C4: Provider Credential Onboarding', () => {
         customStore: memoryStore,
       })
 
-      const sessionData = JSON.stringify({ id: 'op-123', email: 'op@example.com', role: 'admin' })
       const req = new NextRequest('http://localhost:3000/api/integrations/credentials', {
         method: 'POST',
-        headers: {
-          cookie: `grovaitech_session=${encodeURIComponent(sessionData)}`,
-        },
         body: JSON.stringify({
           action: 'onboard',
           clientId,
@@ -943,12 +961,9 @@ describe('Phase 5T-C4: Provider Credential Onboarding', () => {
     })
 
     it('36. POST route returns 403 when deployment belongs to another client', async () => {
-      const sessionData = JSON.stringify({ id: 'op-123', email: 'op@example.com', role: 'admin' })
+      mockAuthenticatedOwner('wrong-client')
       const req = new NextRequest('http://localhost:3000/api/integrations/credentials', {
         method: 'POST',
-        headers: {
-          cookie: `grovaitech_session=${encodeURIComponent(sessionData)}`,
-        },
         body: JSON.stringify({
           action: 'onboard',
           clientId: 'wrong-client',

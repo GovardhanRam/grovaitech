@@ -8,7 +8,6 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server'
-import { cookies } from 'next/headers'
 import { createServerClient } from '@/lib/supabase/server'
 import { searchClientKnowledge } from '@/lib/knowledge'
 import { requireTenantAccess, isPlatformAdmin, getActiveTenantMemberships } from '@/lib/auth'
@@ -19,12 +18,10 @@ interface AuthenticatedOperator {
 }
 
 /**
- * Authenticates the caller operator session.
- * Supports Supabase Auth SSR getUser() and mock session cookie fallback.
+ * Authenticates the caller operator session strictly via Supabase Auth SSR getUser().
  * Fails closed if no valid authenticated user is found.
  */
-async function getAuthenticatedOperator(request?: NextRequest): Promise<AuthenticatedOperator | null> {
-  // 1. Try Supabase server client
+async function getAuthenticatedOperator(): Promise<AuthenticatedOperator | null> {
   try {
     const supabase = await createServerClient()
     if (supabase && typeof supabase.auth?.getUser === 'function') {
@@ -36,45 +33,16 @@ async function getAuthenticatedOperator(request?: NextRequest): Promise<Authenti
         }
       }
     }
-  } catch (err) {
-    // Continue to session cookie check
+  } catch {
+    // Fail closed
   }
-
-  // 2. Check grovaitech_session cookie from request object first (direct in tests/edge runtime)
-  try {
-    const rawReqCookie = request?.cookies?.get('grovaitech_session')?.value
-    if (rawReqCookie) {
-      const parsed = JSON.parse(decodeURIComponent(rawReqCookie))
-      if (parsed && parsed.id) {
-        return {
-          id: parsed.id,
-          email: parsed.email,
-        }
-      }
-    }
-  } catch (err) {}
-
-  // 3. Check grovaitech_session cookie via next/headers cookies() (used in app router runtime)
-  try {
-    const cookieStore = await cookies()
-    const sessionCookie = cookieStore.get('grovaitech_session')?.value
-    if (sessionCookie) {
-      const parsed = JSON.parse(decodeURIComponent(sessionCookie))
-      if (parsed && parsed.id) {
-        return {
-          id: parsed.id,
-          email: parsed.email,
-        }
-      }
-    }
-  } catch (err) {}
 
   return null
 }
 
 export async function POST(request: NextRequest) {
   try {
-    const operator = await getAuthenticatedOperator(request)
+    const operator = await getAuthenticatedOperator()
     if (!operator || !operator.id) {
       return NextResponse.json(
         { error: 'Unauthorized: Valid authenticated operator session required.', errorCode: 'UNAUTHENTICATED' },
@@ -130,7 +98,8 @@ export async function POST(request: NextRequest) {
       referencedDocs: searchResult.referencedDocs,
     })
 
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 })
+  } catch (error) {
+    console.error('[RAG Search API Error]', error)
+    return NextResponse.json({ error: 'Internal server error.' }, { status: 500 })
   }
 }

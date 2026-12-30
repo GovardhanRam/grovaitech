@@ -10,6 +10,10 @@ import { getMockDb } from '@/lib/supabase/mockDbHelper';
 import { cookies } from 'next/headers';
 
 export async function POST(request: NextRequest) {
+  if (process.env.NODE_ENV === 'production') {
+    return NextResponse.json({ error: 'Not Found' }, { status: 404 });
+  }
+
   try {
     const { email, password } = await request.json();
     
@@ -41,7 +45,8 @@ export async function POST(request: NextRequest) {
         role: user.role || 'Admin' 
       } 
     });
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    console.error('[Mock Auth Login Error]', error);
+    return NextResponse.json({ error: 'Internal server error.' }, { status: 500 });
   }
 }

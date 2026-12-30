@@ -9,6 +9,10 @@ import { NextResponse } from 'next/server';
 import { cookies } from 'next/headers';
 
 export async function GET() {
+  if (process.env.NODE_ENV === 'production') {
+    return NextResponse.json({ error: 'Not Found' }, { status: 404 });
+  }
+
   try {
     const cookieStore = await cookies();
     const session = cookieStore.get('grovaitech_session')?.value;
@@ -18,7 +22,8 @@ export async function GET() {
     }
     
     return NextResponse.json({ user: JSON.parse(session) });
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    console.error('[Mock Auth Me Error]', error);
+    return NextResponse.json({ error: 'Internal server error.' }, { status: 500 });
   }
 }
