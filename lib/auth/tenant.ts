@@ -134,12 +134,14 @@ export async function isPlatformAdmin(
     memberships !== undefined ? memberships : await getActiveTenantMemberships(userId)
 
   for (const m of activeMemberships) {
-    // 1. Explicit global platform super admin or operator role
-    if (m.role === 'platform_super_admin' || m.role === 'platform_operator') {
-      return true
-    }
-    // 2. Owner or Admin of an internal (Grovaitech operator) tenant
-    if (m.tenant?.type === 'internal' && (m.role === 'owner' || m.role === 'admin')) {
+    // 1. Platform administrative authority strictly requires an internal tenant
+    if (
+      m.tenant?.type === 'internal' &&
+      (m.role === 'platform_super_admin' ||
+        m.role === 'platform_operator' ||
+        m.role === 'owner' ||
+        m.role === 'admin')
+    ) {
       return true
     }
   }

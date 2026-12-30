@@ -8,7 +8,7 @@
  * and persistent adapter factory simulation.
  */
 
-import { describe, it, expect, beforeEach } from 'vitest'
+import { describe, it, expect, beforeEach, vi } from 'vitest'
 import {
   onboardCredential,
   rotateCredential,
@@ -548,5 +548,122 @@ describe('Phase 5T-C5: Tenant Credential Certification Integration & Concurrency
     expect(result.status).toBe('simulated')
     expect(result.detail).toContain('[SIMULATED]')
     expect(result.detail).toContain('No verified live adapter is active')
+  })
+
+  // 16. Deterministic same-millisecond rotate-during-certification regression test
+  it('16. aborts stale certification deterministically when rotation occurs in the exact same millisecond', async () => {
+    vi.useFakeTimers()
+    try {
+      const frozenTime = new Date('2026-12-30T00:00:00.500Z')
+      vi.setSystemTime(frozenTime)
+
+      await onboardCredential({
+        clientId,
+        deploymentId,
+        provider: 'meta_whatsapp',
+        credentials: {
+          accessToken: 'EAAB_same_ms_v1',
+          phoneNumberId: validPhoneId,
+        },
+        customStore: memoryStore,
+      })
+
+      const initial = await memoryStore.findCredential(clientId, deploymentId, 'meta_whatsapp')
+      expect(initial?.updated_at).toBe('2026-12-30T00:00:00.500Z')
+
+      const sameMsRotateVerifier: ProviderVerifier = async () => {
+        // System clock remains frozen at the exact same millisecond
+        vi.setSystemTime(frozenTime)
+        await rotateCredential({
+          clientId,
+          deploymentId,
+          provider: 'meta_whatsapp',
+          credentials: {
+            accessToken: 'EAAB_same_ms_v2',
+            phoneNumberId: validPhoneId,
+          },
+          customStore: memoryStore,
+        })
+        return { success: true, auditDetails: { check: 'same_ms', passed: true } }
+      }
+
+      const certRes = await certifyIntegration({
+        clientId,
+        deploymentId,
+        provider: 'meta_whatsapp',
+        customVerifier: sameMsRotateVerifier,
+        customStore: memoryStore,
+      })
+
+      expect(certRes.success).toBe(false)
+      expect(certRes.status).toBe('ERROR')
+      expect(certRes.error).toContain('Certification aborted: Credential was rotated or modified concurrently.')
+
+      const rotated = await memoryStore.findCredential(clientId, deploymentId, 'meta_whatsapp')
+      expect(rotated?.id).toBe(initial?.id)
+      expect(rotated?.updated_at).toBe('2026-12-30T00:00:00.501Z')
+      expect(rotated?.certification_status).toBe('CONFIGURED')
+      expect(rotated?.last_verified_at).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  // 17. Deterministic backward-clock skew regression test
+  it('17. strictly advances updated_at and aborts stale certification under backward clock skew', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date('2026-12-30T00:00:10.000Z'))
+
+      await onboardCredential({
+        clientId,
+        deploymentId,
+        provider: 'meta_whatsapp',
+        credentials: {
+          accessToken: 'EAAB_clock_skew_v1',
+          phoneNumberId: validPhoneId,
+        },
+        customStore: memoryStore,
+      })
+
+      const initial = await memoryStore.findCredential(clientId, deploymentId, 'meta_whatsapp')
+      expect(initial?.updated_at).toBe('2026-12-30T00:00:10.000Z')
+
+      const backwardClockVerifier: ProviderVerifier = async () => {
+        // Simulate system clock jumping backwards by 10 seconds
+        vi.setSystemTime(new Date('2026-12-30T00:00:00.000Z'))
+        await rotateCredential({
+          clientId,
+          deploymentId,
+          provider: 'meta_whatsapp',
+          credentials: {
+            accessToken: 'EAAB_clock_skew_v2',
+            phoneNumberId: validPhoneId,
+          },
+          customStore: memoryStore,
+        })
+        return { success: true, auditDetails: { check: 'backward_clock', passed: true } }
+      }
+
+      const certRes = await certifyIntegration({
+        clientId,
+        deploymentId,
+        provider: 'meta_whatsapp',
+        customVerifier: backwardClockVerifier,
+        customStore: memoryStore,
+      })
+
+      expect(certRes.success).toBe(false)
+      expect(certRes.status).toBe('ERROR')
+      expect(certRes.error).toContain('Certification aborted: Credential was rotated or modified concurrently.')
+
+      const rotated = await memoryStore.findCredential(clientId, deploymentId, 'meta_whatsapp')
+      expect(rotated?.id).toBe(initial?.id)
+      expect(rotated?.updated_at).toBe('2026-12-30T00:00:10.001Z')
+      expect(rotated?.certification_status).toBe('CONFIGURED')
+      expect(rotated?.last_verified_at).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

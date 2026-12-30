@@ -426,7 +426,11 @@ export async function rotateCredential(options: RotateCredentialOptions): Promis
     ...validation.safeMetadata,
   }
 
-  const now = new Date().toISOString()
+  const prevMs = existing.updated_at ? Date.parse(existing.updated_at) : 0
+  const nowMs = Date.now()
+  const now = new Date(
+    Number.isFinite(prevMs) && nowMs <= prevMs ? prevMs + 1 : nowMs
+  ).toISOString()
   const updatedRecord: IntegrationCredentialRecord = {
     ...existing,
     credential_type: validation.credentialType,

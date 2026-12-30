@@ -135,7 +135,7 @@ describe('Phase 5B: Reusable Server-Side Tenant Authorization', () => {
   })
 
   describe('3. isPlatformAdmin()', () => {
-    it('returns true when user has explicit platform_super_admin role', async () => {
+    it('returns true when user has explicit platform_super_admin role in an internal tenant', async () => {
       const mockDb = {
         from: vi.fn().mockImplementation((table: string) => {
           if (table === 'tenant_memberships') {
@@ -146,7 +146,7 @@ describe('Phase 5B: Reusable Server-Side Tenant Authorization', () => {
                     data: [
                       {
                         id: 'mem-admin',
-                        tenant_id: 'client-test-synthetic-01',
+                        tenant_id: 'grovaitech-internal',
                         user_id: 'user-admin',
                         role: 'platform_super_admin',
                         status: 'active',
@@ -165,10 +165,10 @@ describe('Phase 5B: Reusable Server-Side Tenant Authorization', () => {
                   eq: vi.fn().mockResolvedValue({
                     data: [
                       {
-                        id: 'client-test-synthetic-01',
-                        name: 'Test Tenant',
-                        slug: 'test-tenant',
-                        type: 'customer',
+                        id: 'grovaitech-internal',
+                        name: 'Grovaitech Internal',
+                        slug: 'grovaitech-internal',
+                        type: 'internal',
                         status: 'active',
                       },
                     ],
@@ -292,13 +292,13 @@ describe('Phase 5B: Reusable Server-Side Tenant Authorization', () => {
       const mockMemberships: any[] = [
         {
           id: 'mem-admin',
-          tenant_id: 'client-test-synthetic-01',
+          tenant_id: 'grovaitech-internal',
           user_id: 'user-admin',
           role: 'platform_super_admin',
           status: 'active',
           tenant: {
-            id: 'client-test-synthetic-01',
-            type: 'customer',
+            id: 'grovaitech-internal',
+            type: 'internal',
           },
         },
       ]
@@ -307,6 +307,22 @@ describe('Phase 5B: Reusable Server-Side Tenant Authorization', () => {
       expect(result).toBe(true)
       expect(createServerClient).not.toHaveBeenCalled()
       expect(createAdminClient).not.toHaveBeenCalled()
+
+      const customerPlatformRoleMemberships: any[] = [
+        {
+          id: 'mem-fake-plat',
+          tenant_id: 'client-test-synthetic-01',
+          user_id: 'user-fake-plat',
+          role: 'platform_super_admin',
+          status: 'active',
+          tenant: {
+            id: 'client-test-synthetic-01',
+            type: 'customer',
+          },
+        },
+      ]
+      expect(await isPlatformAdmin('user-fake-plat', customerPlatformRoleMemberships)).toBe(false)
+      expect(createServerClient).not.toHaveBeenCalled()
 
       const nonAdminMemberships: any[] = [
         {
