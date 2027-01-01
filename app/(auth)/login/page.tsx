@@ -12,6 +12,7 @@
 import { useState, useEffect } from 'react'
 import Link from 'next/link'
 import { createClient } from '@/lib/supabase/client'
+import { resolveOAuthRedirectUrl } from '@/lib/auth/redirect'
 import { Loader2, ShieldCheck } from 'lucide-react'
 import { BrandLogo } from '@/components/ui'
 
@@ -34,10 +35,13 @@ export default function LoginPage() {
     setGoogleLoading(true)
     setError('')
     try {
+      const redirectTo = resolveOAuthRedirectUrl({
+        browserOrigin: typeof window !== 'undefined' ? window.location.origin : undefined,
+      })
       const { error } = await supabase.auth.signInWithOAuth({
         provider: 'google',
         options: {
-          redirectTo: `${window.location.origin}/auth/callback`,
+          redirectTo,
         },
       })
       if (error) {
